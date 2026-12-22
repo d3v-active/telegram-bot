@@ -57,6 +57,7 @@ import {
   parseNotificationFeatureFlags,
   type NotificationFeatureFlags,
 } from "./notifications/featureFlags.js";
+import { safeBaseUrl } from "./notifications/link-safety.js";
 import {
   DEFAULT_LOCALE,
   normalizeLocale,
@@ -500,8 +501,9 @@ export interface BotConfig extends StellarConfig {
   telegramApiRoot: string | null;
   /**
    * Optional Mimir web-app origin (MIMIR_APP_URL) behind the "Open in Mimir"
-   * notification button; null leaves the keyboard explorer-only. Validated as
-   * an https URL at load time.
+   * notification button; null leaves the keyboard explorer-only. Validated at
+   * load time against the notification link policy (https, or loopback http in
+   * the mock profile).
    */
   mimirAppUrl: string | null;
   /** Optional bearer token for health endpoint authentication. Null disables auth. The server rejects Authorization headers over 4096 UTF-8 bytes before comparison. */
@@ -613,6 +615,11 @@ const DEFAULTS = {
 function defaultHealthPort(): number {
   return fallbackHealthPort(process.env.PORT);
 }
+
+/** Plain base-10 integer spelling (rejects hex, octal, binary, exponents, `+`, decimals). */
+const PLAIN_DECIMAL_INT_RE = /^-?\d+$/;
+const UNSIGNED_DECIMAL_INT_RE = /^\d+$/;
+const MAX_TCP_PORT = 65_535;
 
 /** Strkey for a contract: `C` + 55 base32 characters. */
 const CONTRACT_ID_RE = /^C[A-Z2-7]{55}$/;
@@ -796,6 +803,22 @@ function collector(profile: Record<string, string>) {
     optionalUrl(name: string): string | null {
       const value = read(name);
       if (value === undefined) return null;
+
+      // Webhook URLs must use https (Telegram requirement)
+      if (name === "TELEGRAM_WEBHOOK_URL") {
+        try {
+          const parsed = new URL(value);
+          if (parsed.protocol !== "https:") {
+            problems.push(`${name} must use https:// (Telegram requirement); got "${value}"`);
+            return null;
+          }
+        } catch {
+          problems.push(`${name} is not a valid URL; got "${value}"`);
+          return null;
+        }
+        return value;
+      }
+
       try {
         assertRpcEndpointUrl(value, name);
       } catch (err) {
@@ -858,16 +881,50 @@ function collector(profile: Record<string, string>) {
       return value;
     },
 
-    int(name: string, fallback: number, min: number): number {
+    /**
+     * Validate an explorer or Mimir app base URL against the notification
+     * link policy. Rejects values the renderers would never turn into a link
+     * (non-https, userinfo, whitespace or control characters, oversized).
+     * The mock profile may use a loopback `http:` URL for local fixtures.
+     * The message names only the affected configuration key.
+     */
+    linkBaseUrl(name: string, value: string): string {
+      const allowLoopbackHttp = activeProfileName() === MOCK_PROFILE_NAME;
+      if (safeBaseUrl(value, { allowLoopbackHttp }) === null) {
+        problems.push(
+          allowLoopbackHttp
+            ? `${name} must be an https URL (or a loopback http URL in the mock profile)`
+            : `${name} must be an https URL`,
+        );
+      }
+      return value;
+    },
+
+    /** Optional base URL that the notification link policy can render. */
+    optionalLinkBaseUrl(name: string): string | null {
+      const value = read(name);
+      if (value === undefined) return null;
+      return this.linkBaseUrl(name, value);
+    },
+
+    int(name: string, fallback: number, min: number, max?: number): number {
       const raw = read(name);
       if (raw === undefined) return fallback;
+      if (!PLAIN_DECIMAL_INT_RE.test(raw)) {
+        problems.push(`${name} must be an integer (plain decimal digits); got "${raw}"`);
+        return fallback;
+      }
       const parsed = Number(raw);
-      if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
-        problems.push(`${name} must be an integer; got "${raw}"`);
+      if (!Number.isSafeInteger(parsed)) {
+        problems.push(`${name} must be an integer within safe integer range; got "${raw}"`);
         return fallback;
       }
       if (parsed < min) {
         problems.push(`${name} must be >= ${min}; got ${parsed}`);
+        return fallback;
+      }
+      if (max !== undefined && parsed > max) {
+        problems.push(`${name} must be <= ${max}; got ${parsed}`);
         return fallback;
       }
       return parsed;
@@ -909,9 +966,13 @@ function collector(profile: Record<string, string>) {
     optionalPositiveInt(name: string): number | undefined {
       const raw = read(name);
       if (raw === undefined) return undefined;
+      if (!UNSIGNED_DECIMAL_INT_RE.test(raw)) {
+        problems.push(`${name} must be a positive integer (plain decimal digits); got "${raw}"`);
+        return undefined;
+      }
       const parsed = Number(raw);
-      if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0) {
-        problems.push(`${name} must be a positive integer; got "${raw}"`);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        problems.push(`${name} must be a positive integer within safe integer range; got "${raw}"`);
         return undefined;
       }
       return parsed;
@@ -920,13 +981,15 @@ function collector(profile: Record<string, string>) {
     optionalPort(name: string): number | null {
       const raw = read(name);
       if (raw === undefined) return null;
-      const parsed = Number(raw);
-      if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
-        problems.push(`${name} must be an integer port number (1–65535); got "${raw}"`);
+      if (!UNSIGNED_DECIMAL_INT_RE.test(raw)) {
+        problems.push(
+          `${name} must be an integer port number (1–${MAX_TCP_PORT}, plain decimal digits); got "${raw}"`,
+        );
         return null;
       }
-      if (parsed < 1 || parsed > 65_535) {
-        problems.push(`${name} must be between 1 and 65535; got ${parsed}`);
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_TCP_PORT) {
+        problems.push(`${name} must be between 1 and ${MAX_TCP_PORT}; got ${raw}`);
         return null;
       }
       return parsed;
@@ -1203,9 +1266,9 @@ function stellarFrom(c: ReturnType<typeof collector>): StellarConfig {
     ...(activeProfileName() === MOCK_PROFILE_NAME ? { allowLoopbackRpc: true } : {}),
     horizonUrl: c.url("STELLAR_HORIZON_URL", namedDefaults.horizonUrl),
     networkPassphrase: c.get("STELLAR_NETWORK_PASSPHRASE") ?? namedDefaults.passphrase,
-    explorerBaseUrl: c.url(
+    explorerBaseUrl: c.linkBaseUrl(
       "STELLAR_EXPLORER_BASE_URL",
-      "https://stellar.expert/explorer",
+      c.get("STELLAR_EXPLORER_BASE_URL") ?? "https://stellar.expert/explorer",
     ),
   };
 }
@@ -1382,7 +1445,7 @@ export function loadConfig(): BotConfig {
     logBufferLines: c.int("LOG_BUFFER_LINES", DEFAULTS.logBufferLines, 0),
     telegramWebhookUrl: c.optionalUrl("TELEGRAM_WEBHOOK_URL"),
     telegramApiRoot: c.loopbackApiRoot("TELEGRAM_API_ROOT"),
-    mimirAppUrl: c.optionalHttpsUrl("MIMIR_APP_URL"),
+    mimirAppUrl: c.optionalLinkBaseUrl("MIMIR_APP_URL"),
     healthAuthToken: c.optionalSecret("HEALTH_AUTH_TOKEN"),
     atomFeedEnabled: c.bool("ATOM_FEED_ENABLED", DEFAULTS.atomFeedEnabled),
     atomFeedMaxEntries: c.int("ATOM_FEED_MAX_ENTRIES", DEFAULTS.atomFeedMaxEntries, 1),
@@ -1659,6 +1722,7 @@ export const CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "TELEGRAM_SQUAD_MESSAGE_THREAD_ID", secret: false },
   { key: "TELEGRAM_DEFAULT_TOPIC_ID", secret: false },
   { key: "TELEGRAM_CATEGORY_TOPICS", secret: false },
+  { key: "TELEGRAM_WEBHOOK_URL", secret: false },
   { key: "ALLOWED_CHAT_IDS", secret: true },
   { key: "OPERATOR_TELEGRAM_USER_ID", secret: true },
   { key: "POLL_INTERVAL_MS", secret: false, hasBuiltInDefault: true },

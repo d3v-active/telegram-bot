@@ -35,7 +35,7 @@
  * cycle to re-derive its position from a ledger number and re-notify.
  */
 
-import { pathToFileURL } from "node:url";
+import { isDirectExecution } from "../cli.js";
 
 import type { rpc } from "@stellar/stellar-sdk";
 
@@ -63,6 +63,8 @@ import {
   type ContractSource,
   type DecodedEvent,
 } from "./decode.js";
+import { scanJsonReplacer } from "./scan-json.js";
+export { scanJsonReplacer };
 import {
   formatRpcTiming,
   RpcTiming,
@@ -497,11 +499,6 @@ export function hasFlag(name: string): boolean {
   return process.argv.includes(`--${name}`);
 }
 
-/** JSON.stringify replacer: bigint becomes a decimal string (never leaked as Number). */
-export function scanJsonReplacer(_key: string, value: unknown): unknown {
-  if (typeof value === "bigint") return value.toString();
-  return value;
-}
 
 export interface ScanJsonEvent {
   ledger: number;
@@ -799,8 +796,7 @@ async function main(): Promise<void> {
 
 // Only when executed directly, not when imported by the poller. The audit
 // report has its own entrypoint (src/audit-cli.ts) that calls runAuditCli().
-const invokedPath = process.argv[1];
-if (invokedPath && import.meta.url === pathToFileURL(invokedPath).href) {
+if (isDirectExecution(import.meta.url)) {
   main().catch((err: unknown) => {
     console.error(err instanceof Error ? err.message : err);
     process.exit(1);
